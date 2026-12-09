@@ -1,6 +1,9 @@
 name: Build EX20v v2 with NFQUEUE
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-nfqueue.yml']
   workflow_dispatch:
     inputs:
       extra_packages:
