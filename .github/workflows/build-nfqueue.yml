@@ -1,0 +1,138 @@
+name: Build EX20v v2 with NFQUEUE
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_packages:
+        description: Include the optional LuCI and AdGuard Home packages
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  OPENWRT_COMMIT: 2d1c9d1b85b8e5204420c0dd71a8421ddfe1dfd4
+  ZAPRET_VERSION: v1.0.8
+  ZAPRET_SHA256: b3bda750758816f3d31147cdda3226321e5caf8d8ec7e23ae06c5ea96db4e43b
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h .
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang curl flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync squashfs-tools swig unzip zlib1g-dev file wget
+
+      - name: Get OpenWrt and apply patches
+        run: |
+          git init openwrt
+          cd openwrt
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth=1 origin "$OPENWRT_COMMIT"
+          git checkout --detach FETCH_HEAD
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
+
+      - name: Configure EX20v v2
+        working-directory: openwrt
+        env:
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          ./scripts/feeds update packages luci
+
+          image_packages=(kmod-nfnetlink-queue kmod-nft-queue)
+          feed_packages=(luci luci-app-sqm luci-app-irqbalance)
+          if [[ "$EXTRA_PACKAGES" == true ]]; then
+            extras=(luci-app-ddns luci-app-banip luci-app-https-dns-proxy luci-app-wol
+              luci-app-advanced-reboot luci-app-commands adguardhome luci-app-adguardhome)
+            image_packages+=("${extras[@]}")
+            feed_packages+=("${extras[@]}")
+          fi
+          ./scripts/feeds install "${feed_packages[@]}"
+
+          profile=CONFIG_TARGET_econet_en7528_DEVICE_tplink_ex20v-v2=y
+          printf '%s\n' \
+            CONFIG_TARGET_econet=y \
+            CONFIG_TARGET_econet_en7528=y \
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y \
+            "$profile" > .config
+          printf 'CONFIG_PACKAGE_%s=y\n' "${image_packages[@]}" >> .config
+          make defconfig
+
+          grep -Fx "$profile" .config
+          for package in "${image_packages[@]}"; do
+            grep -Fx "CONFIG_PACKAGE_$package=y" .config
+          done
+          printf '%s\n' "${image_packages[@]}" > "$RUNNER_TEMP/image-packages.txt"
+
+      - name: Bundle zapret2 for MIPS little-endian
+        working-directory: openwrt
+        run: |
+          asset="zapret2-$ZAPRET_VERSION-openwrt-embedded.tar.gz"
+          archive="$RUNNER_TEMP/$asset"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/bol-van/zapret2/releases/download/$ZAPRET_VERSION/$asset"
+          printf '%s  %s\n' "$ZAPRET_SHA256" "$archive" | sha256sum -c -
+
+          dest=files/opt/zapret2
+          mkdir -p "$dest"
+          tar -xzf "$archive" -C "$dest" --strip-components=1
+          find "$dest/binaries" -mindepth 1 -maxdepth 1 -type d ! -name linux-mipsel \
+            -exec rm -rf -- {} +
+          test -x "$dest/binaries/linux-mipsel/nfqws2"
+          file "$dest/binaries/linux-mipsel/nfqws2" | grep -E 'ELF 32-bit LSB.*MIPS'
+          test -f "$dest/config.default"
+          test -f "$dest/init.d/openwrt/zapret2"
+
+      - name: Build
+        working-directory: openwrt
+        run: |
+          make download -j8 || make download -j1 V=s
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Verify and collect the sysupgrade image
+        run: |
+          mkdir out
+          target=openwrt/bin/targets/econet/en7528
+          image=out/ex20v-v2-sysupgrade.bin
+          cp "$target"/*tplink_ex20v-v2-squashfs-sysupgrade.bin "$image"
+          cp "$target"/*tplink_ex20v-v2.manifest out/manifest.txt
+
+          archive_dir=sysupgrade-tplink_ex20v-v2
+          tar -xOf "$image" "$archive_dir/kernel" > "$RUNNER_TEMP/ex20v-kernel.bin"
+          kernel_size=$(stat -c%s "$RUNNER_TEMP/ex20v-kernel.bin")
+          test "$kernel_size" -gt 0
+          test "$kernel_size" -le 6291456
+          tar -xOf "$image" "$archive_dir/root" > "$RUNNER_TEMP/ex20v-root.squashfs"
+          unsquashfs -ll "$RUNNER_TEMP/ex20v-root.squashfs" > "$RUNNER_TEMP/ex20v-root-files.txt"
+          grep -E '/lib/modules/[^/]+/nfnetlink_queue\.ko(\.[a-z0-9]+)?$' "$RUNNER_TEMP/ex20v-root-files.txt"
+          grep -E '/lib/modules/[^/]+/nft_queue\.ko(\.[a-z0-9]+)?$' "$RUNNER_TEMP/ex20v-root-files.txt"
+          grep -E '^-[rwx-]{2}x.* /?squashfs-root/opt/zapret2/binaries/linux-mipsel/nfqws2$' \
+            "$RUNNER_TEMP/ex20v-root-files.txt"
+          while IFS= read -r package; do
+            awk -v package="$package" '$1 == package { found=1 } END { exit !found }' out/manifest.txt
+          done < "$RUNNER_TEMP/image-packages.txt"
+
+          (cd out && sha256sum ex20v-v2-sysupgrade.bin manifest.txt > sha256sums.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ex20v-v2-nfqueue-sysupgrade
+          path: out/
+          if-no-files-found: error
