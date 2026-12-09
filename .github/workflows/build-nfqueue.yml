@@ -59,6 +59,11 @@ jobs:
         run: |
           ./scripts/feeds update packages luci
 
+          # The bundled libffi o32 assembly in GLib requires normal MIPS mode.
+          glib2_makefile=feeds/packages/libs/glib2/Makefile
+          sed -i '/^include $(INCLUDE_DIR)\/package\.mk$/i PKG_BUILD_FLAGS += no-mips16' "$glib2_makefile"
+          grep -Fx 'PKG_BUILD_FLAGS += no-mips16' "$glib2_makefile"
+
           image_packages=(kmod-nfnetlink-queue kmod-nft-queue)
           feed_packages=(luci luci-app-sqm luci-app-irqbalance)
           if [[ "$EXTRA_PACKAGES" == true ]]; then
